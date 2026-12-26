@@ -355,6 +355,28 @@ pub enum ContractError {
     /// Migration abort operation.
     AbortMigration = 90,
 
-    /// Escrow TTL is invalid (must not be `u64::MAX`).
-    InvalidEscrowTtl = 91,
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Extended Errors (81-82, 91-95)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /// Daily sending limit exceeded for this corridor.
+    DailyLimitExceeded = 81,
+
+    /// Escrow is locked and cannot be released yet.
+    EscrowLocked = 82,
+
+    /// Batch contains remittances with mixed tokens.
+    MixedTokenBatch = 91,
+
+    /// Generic invalid input supplied to a contract operation.
+    InvalidInput = 92,
+
+    /// Rate limit configuration is invalid.
+    InvalidRateLimitConfig = 93,
+
+    /// Recipient hash is not a valid 32-byte commitment.
+    InvalidRecipientHash = 94,
+
+    /// Governance timelock has not elapsed yet.
+    TimelockNotElapsed = 95,
 }
