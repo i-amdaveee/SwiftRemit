@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Keypair, xdr } from "@stellar/stellar-sdk";
+import { Keypair, StrKey, xdr } from "@stellar/stellar-sdk";
 import { SwiftRemitClient } from "./client.js";
 
 const admin = Keypair.random().publicKey();
@@ -46,10 +46,24 @@ describe("#1903 canonical blacklist wrapper", () => {
     await sdk.setBlacklistStatus(admin, user, true);
     await sdk.setBlacklistStatus(admin, user, false);
     expect(prepare.mock.calls.map((call) => call[1])).toEqual([
-      "set_blacklist_status", "set_blacklist_status",
+      "set_user_blacklisted", "set_user_blacklisted",
     ]);
+    expect(prepare.mock.calls[0][2][0].address()?.accountId()?.ed25519()).toEqual(
+      StrKey.decodeEd25519PublicKey(user),
+    );
     expect(prepare.mock.calls[0][2][1].b()).toBe(true);
     expect(prepare.mock.calls[1][2][1].b()).toBe(false);
+  });
+});
+
+describe("#1978 expireRemittance contract entry point", () => {
+  it("routes through process_expired_remittances with a single ID", async () => {
+    const sdk = client();
+    const prepare = vi.spyOn(sdk, "prepareTransaction").mockResolvedValue({} as never);
+    await sdk.expireRemittance(user, 42n);
+    expect(prepare.mock.calls[0][1]).toBe("process_expired_remittances");
+    expect(prepare.mock.calls[0][2]).toHaveLength(1);
+    expect(prepare.mock.calls[0][2][0].vec()).toHaveLength(1);
   });
 });
 

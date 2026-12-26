@@ -50,6 +50,18 @@ use crate::{storage, ContractError};
 /// need sub-minute precision for remittance corridors.
 pub const ORACLE_STALENESS_LEDGERS: u32 = 360;
 
+/// Minimum permitted oracle staleness window (#1836).
+///
+/// A window of `0` would make every rate stale the instant it is published, so
+/// `set_oracle` rejects it with `ContractError::InvalidStalenessWindow`.
+pub const ORACLE_STALENESS_MIN_LEDGERS: u32 = 1;
+
+/// Maximum permitted oracle staleness window (#1836).
+///
+/// 1_000_000 ledgers is roughly 58 days at 5s/ledger — beyond that a "fresh"
+/// rate is meaningless and the window is almost certainly a typo.
+pub const ORACLE_STALENESS_MAX_LEDGERS: u32 = 1_000_000;
+
 /// Minimum acceptable rate value (1 bps = 0.01%). Zero is rejected as it would
 /// imply a free-for-all conversion and is almost certainly an oracle bug.
 pub const ORACLE_RATE_MIN_BPS: u32 = 1;
@@ -78,6 +90,16 @@ pub fn set_staleness_window(env: &Env, ledgers: u32) {
 /// Reads the staleness window; falls back to `ORACLE_STALENESS_LEDGERS`.
 pub fn get_staleness_window(env: &Env) -> u32 {
     storage::get_oracle_staleness_window(env).unwrap_or(ORACLE_STALENESS_LEDGERS)
+}
+
+/// Removes the configured oracle address and staleness window.
+///
+/// After this call `get_oracle_address` returns `None` and
+/// `get_fx_rate_guarded` returns `Ok(None)`, so callers fall back to
+/// off-chain FX rates.
+pub fn clear_oracle(env: &Env) {
+    storage::clear_oracle_address(env);
+    storage::clear_oracle_staleness_window(env);
 }
 
 // ─── FX Rate type ────────────────────────────────────────────────────────────

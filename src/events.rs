@@ -88,6 +88,11 @@ pub fn emit_paused(env: &Env, admin: Address) {
     emit_event!(env, "admin", "paused", admin);
 }
 
+/// Emits an event when the configured oracle is cleared by an admin.
+pub fn emit_oracle_cleared(env: &Env, caller: Address) {
+    emit_event!(env, "oracle", "cleared", caller);
+}
+
 /// Emits an event when the contract is unpaused by an admin.
 pub fn emit_unpaused(env: &Env, admin: Address) {
     emit_event!(env, "admin", "unpaused", admin);
@@ -567,6 +572,28 @@ pub fn emit_escrow_refunded(
     env.events().publish(
         (Symbol::new(env, "escrow_refunded"), transfer_id),
         (sender, amount),
+    );
+}
+
+/// Emits an event when the oracle address or staleness window is updated.
+///
+/// Topics: `("oracle", "updated")`
+/// Payload: `(schema_version, ledger_seq, ledger_ts, caller, old_oracle, new_oracle, staleness_window)`
+pub fn emit_oracle_updated(
+    env: &Env,
+    caller: Address,
+    old_oracle: Option<Address>,
+    new_oracle: Address,
+    staleness_window: u32,
+) {
+    emit_event!(
+        env,
+        "oracle",
+        "updated",
+        caller,
+        old_oracle,
+        new_oracle,
+        staleness_window
     );
 }
 

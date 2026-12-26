@@ -307,7 +307,7 @@ pub enum ContractError {
     RecipientHashMismatch = 75,
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // Misc / Extended Errors (76-90)
+    // Misc / Extended Errors (76-89)
     // ═══════════════════════════════════════════════════════════════════════════
 
     /// Migration validation failed.
@@ -324,6 +324,8 @@ pub enum ContractError {
 
     /// Generic "not found" error for miscellaneous lookups.
     NotFound = 80,
+
+    // Codes 81 and 82 are intentionally unassigned to preserve the published numbering.
 
     /// Evidence hash for a dispute is not a valid 32-byte SHA-256 commitment.
     MalformedEvidenceHash = 83,
@@ -352,4 +354,29 @@ pub enum ContractError {
 
     /// Migration abort operation.
     AbortMigration = 90,
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Extended Errors (81-82, 91-95)
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    /// Daily sending limit exceeded for this corridor.
+    DailyLimitExceeded = 81,
+
+    /// Escrow is locked and cannot be released yet.
+    EscrowLocked = 82,
+
+    /// Batch contains remittances with mixed tokens.
+    MixedTokenBatch = 91,
+
+    /// Generic invalid input supplied to a contract operation.
+    InvalidInput = 92,
+
+    /// Rate limit configuration is invalid.
+    InvalidRateLimitConfig = 93,
+
+    /// Recipient hash is not a valid 32-byte commitment.
+    InvalidRecipientHash = 94,
+
+    /// Governance timelock has not elapsed yet.
+    TimelockNotElapsed = 95,
 }

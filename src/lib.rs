@@ -65,6 +65,8 @@ mod test_agent_migration;
 mod test_property;
 #[cfg(all(test, feature = "legacy-tests"))]
 mod test_protocol_fee;
+#[cfg(test)]
+mod test_retry_transaction;
 #[cfg(all(test, feature = "legacy-tests"))]
 mod test_roles;
 #[cfg(all(test, feature = "legacy-tests"))]
@@ -84,6 +86,8 @@ mod test_volume_cap;
 #[cfg(test)]
 mod test_issue_1832;
 #[cfg(test)]
+mod test_issue_1835;
+#[cfg(test)]
 mod test_issues_1826_1827_1828_1829;
 
 
@@ -101,6 +105,8 @@ mod test_recipient_verification;
 mod governance;
 #[cfg(all(test, feature = "legacy-tests"))]
 mod test_governance;
+#[cfg(test)]
+mod test_governance_paused;
 #[cfg(all(test, feature = "legacy-tests"))]
 mod test_governance_property;
 #[cfg(test)]
@@ -154,7 +160,7 @@ pub use storage::*;
 pub use transaction_controller::*;
 pub use transitions::*;
 pub use oracle::{
-    configure_oracle, get_fx_rate_guarded, get_oracle_address, set_oracle_address,
+    clear_oracle, configure_oracle, get_fx_rate_guarded, get_oracle_address, set_oracle_address,
     validate_rate, FxRate, ORACLE_STALENESS_LEDGERS, ORACLE_RATE_MIN_BPS, ORACLE_RATE_MAX_BPS,
 };
 pub use recipient_verification::{
@@ -377,7 +383,7 @@ pub struct SwiftRemitContract;
 // Configurable Values at Deployment:
 // - initial fee_bps: Set during initialize(), can be any value 0-10000
 //   This value can be configured via the INITIAL_FEE_BPS environment variable
-//   in deployment scripts (deploy.sh, deploy.ps1)
+//   in deployment scripts (scripts/deploy.sh, scripts/deploy.ps1)
 //
 // Runtime Configurable Values:
 // - fee_bps: Can be updated by admin via update_fee()
@@ -519,12 +525,34 @@ impl SwiftRemitContract {
     ///
     /// * `Ok(())` - Agent successfully registered
     /// * `Err(ContractError::NotInitialized)` - Contract not initialized
+    /// * `Err(ContractError::UserBlacklisted)` - `agent` is blacklisted (#1841)
+    /// * `Err(ContractError::AgentAlreadyRegistered)` - `agent` is already registered
+    ///
+    /// # Blacklisting after registration (#1841)
+    ///
+    /// Blacklisting an address that is already a registered agent does **not**
+    /// revoke the registration or the `Settler` role. Instead the blacklist is
+    /// enforced at settlement time: `confirm_payout`, partial payout and batch
+    /// settlement all reject a blacklisted agent with `UserBlacklisted`, so the
+    /// agent cannot move funds while blacklisted. Removing the address from the
+    /// blacklist restores its ability to settle. Use `remove_agent` to revoke
+    /// the registration itself.
     ///
     /// # Authorization
     ///
     /// Requires authentication from a registered admin.
     pub fn register_agent(env: Env, caller: Address, agent: Address, kyc_hash: Option<soroban_sdk::BytesN<32>>) -> Result<(), ContractError> {
         require_admin(&env, &caller)?;
+
+        // #1841: A blacklisted address must never be onboarded as an agent.
+        // Checked before any state mutation so a rejected call leaves no trace.
+        if is_user_blacklisted(&env, &agent) {
+            return Err(ContractError::UserBlacklisted);
+        }
+
+        if is_agent_registered(&env, &agent) {
+            return Err(ContractError::AgentAlreadyRegistered);
+        }
 
         set_agent_registered(&env, &agent, true);
         assign_role(&env, &agent, &Role::Settler);
@@ -536,6 +564,43 @@ impl SwiftRemitContract {
         // Event: Agent registered - Fires when admin adds a new agent to the approved list
         // Used by off-chain systems to track which addresses can confirm payouts
         emit_agent_registered(&env, agent, caller.clone(), kyc_hash);
+
+        Ok(())
+    }
+
+    /// Updates the KYC metadata hash stored for an already-registered agent.
+    ///
+    /// Only the contract admin can update an agent's KYC hash. The agent must
+    /// already be registered; use `register_agent` to onboard a new agent.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The contract execution environment
+    /// * `caller` - Address of the admin authorizing the update
+    /// * `agent` - Address of the registered agent
+    /// * `kyc_hash` - New KYC metadata hash to store
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(())` - KYC hash successfully updated
+    /// * `Err(ContractError::AgentNotRegistered)` - Agent is not registered
+    ///
+    /// # Authorization
+    ///
+    /// Requires authentication from a registered admin.
+    pub fn update_agent_kyc_hash(
+        env: Env,
+        caller: Address,
+        agent: Address,
+        kyc_hash: soroban_sdk::BytesN<32>,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller)?;
+
+        if !is_agent_registered(&env, &agent) {
+            return Err(ContractError::AgentNotRegistered);
+        }
+
+        set_agent_kyc_hash(&env, &agent, &kyc_hash);
 
         Ok(())
     }
@@ -614,8 +679,9 @@ impl SwiftRemitContract {
     /// via `get_oracle_rate()` and the rate is logged alongside new remittances when
     /// the `oracle` feature flag is enabled.
     ///
-    /// Passing a staleness window of `0` retains the current window (or the default
-    /// of `ORACLE_STALENESS_LEDGERS` if not previously set).
+    /// Passing `None` retains the current window (or the default of
+    /// `ORACLE_STALENESS_LEDGERS` if not previously set). An explicit window must
+    /// be between `ORACLE_STALENESS_MIN_LEDGERS` and `ORACLE_STALENESS_MAX_LEDGERS`.
     ///
     /// # Authorization
     ///
@@ -625,6 +691,8 @@ impl SwiftRemitContract {
     ///
     /// * `ContractError::InvalidOracleAddress` — the oracle address is the contract
     ///   itself or is otherwise invalid.
+    /// * `ContractError::InvalidStalenessWindow` — the supplied staleness window is
+    ///   zero or above `ORACLE_STALENESS_MAX_LEDGERS`.
     /// * `ContractError::Unauthorized` — caller is not an admin.
     pub fn set_oracle(
         env: Env,
@@ -635,15 +703,52 @@ impl SwiftRemitContract {
         caller.require_auth();
         require_admin(&env, &caller)?;
 
+        let old_oracle = oracle::get_oracle_address(&env);
+
         // Validate and store oracle address.
         oracle::configure_oracle(&env, &oracle)?;
 
-        // Update staleness window if explicitly provided.
+        // Update staleness window if explicitly provided. #1836: a window of 0
+        // (or an absurdly large one) is rejected rather than silently ignored.
         if let Some(window) = staleness_window_ledgers {
-            if window > 0 {
-                oracle::set_staleness_window(&env, window);
+            if window < oracle::ORACLE_STALENESS_MIN_LEDGERS
+                || window > oracle::ORACLE_STALENESS_MAX_LEDGERS
+            {
+                return Err(ContractError::InvalidStalenessWindow);
             }
+            oracle::set_staleness_window(&env, window);
         }
+
+        let staleness_window = oracle::get_staleness_window(&env);
+        crate::events::emit_oracle_updated(
+            &env,
+            caller,
+            old_oracle,
+            oracle,
+            staleness_window,
+        );
+
+        Ok(())
+    }
+
+    /// Removes the configured oracle address and staleness window.
+    ///
+    /// After clearing, `get_oracle()` returns `None` and `get_oracle_rate()`
+    /// returns `Ok(None)`, so callers fall back to off-chain FX rates.
+    ///
+    /// # Authorization
+    ///
+    /// Requires authentication from a registered admin.
+    ///
+    /// # Errors
+    ///
+    /// * `ContractError::Unauthorized` — caller is not an admin.
+    pub fn clear_oracle(env: Env, caller: Address) -> Result<(), ContractError> {
+        caller.require_auth();
+        require_admin(&env, &caller)?;
+
+        oracle::clear_oracle(&env);
+        emit_oracle_cleared(&env, caller);
 
         Ok(())
     }
@@ -1695,7 +1800,23 @@ impl SwiftRemitContract {
     /// stuck in `Processing` (admin only).
     pub fn set_processing_timeout(env: Env, caller: Address, seconds: u64) -> Result<(), ContractError> {
         require_admin(&env, &caller)?;
+        // #1834: bound the timeout so it can neither be zero (instant recovery
+        // while an agent is mid-payout) nor so large that the recovery
+        // deadline overflows.
+        if seconds < crate::config::MIN_PROCESSING_TIMEOUT_SECONDS
+            || seconds > crate::config::MAX_PROCESSING_TIMEOUT_SECONDS
+        {
+            return Err(ContractError::InvalidProcessingTimeout);
+        }
+        let old = storage::get_processing_timeout(&env);
         storage::set_processing_timeout(&env, seconds);
+        crate::events::emit_config_updated(
+            &env,
+            soroban_sdk::symbol_short!("proc_to"),
+            old,
+            seconds,
+            caller.clone(),
+        );
         Ok(())
     }
 
@@ -2399,6 +2520,29 @@ impl SwiftRemitContract {
         get_remittance(&env, remittance_id)
     }
 
+    /// Returns the recorded partial payout history for a remittance.
+    ///
+    /// Read-only: no auth required and no state changes. Records are returned in
+    /// the order they were recorded. Returns an empty vector when no partial
+    /// payouts have been recorded for the remittance.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - The contract execution environment
+    /// * `remittance_id` - ID of the remittance to query
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Vec<PartialPayoutRecord>)` - Partial payout records in recorded order
+    /// * `Err(ContractError::RemittanceNotFound)` - Remittance ID does not exist
+    pub fn get_partial_payout_history(
+        env: Env,
+        remittance_id: u64,
+    ) -> Result<Vec<PartialPayoutRecord>, ContractError> {
+        get_remittance(&env, remittance_id)?;
+        Ok(storage::get_partial_payout_history(&env, remittance_id))
+    }
+
     /// Returns a paginated list of remittance IDs for a given sender.
     ///
     /// # Arguments
@@ -3063,17 +3207,22 @@ pub fn cancel_admin_proposal(env: Env, caller: Address) -> Result<(), ContractEr
         let counter = get_escrow_counter(&env)?;
         let transfer_id = counter.checked_add(1).ok_or(ContractError::Overflow)?;
 
+        // #1843: an escrow created while the global TTL is 0 used to get
+        // `expiry = None`, which `is_escrow_expired` never reports as expired —
+        // the sender had no exit path at all. Fall back to the protocol default
+        // TTL so every escrow is refundable by the sender once it elapses.
         let ttl = crate::storage::get_escrow_ttl(&env)?;
-        let expiry = if ttl == 0 {
-            None
+        let effective_ttl = if ttl == 0 {
+            crate::storage::DEFAULT_ESCROW_TTL
         } else {
-            Some(
-                env.ledger()
-                    .timestamp()
-                    .checked_add(ttl)
-                    .ok_or(ContractError::Overflow)?,
-            )
+            ttl
         };
+        let expiry = Some(
+            env.ledger()
+                .timestamp()
+                .checked_add(effective_ttl)
+                .ok_or(ContractError::Overflow)?,
+        );
 
         let escrow = Escrow {
             transfer_id,
@@ -4311,6 +4460,9 @@ pub fn cancel_admin_proposal(env: Env, caller: Address) -> Result<(), ContractEr
         treasury: Address,
     ) -> Result<(), ContractError> {
         require_admin(&env, &caller)?;
+        if treasury == env.current_contract_address() {
+            return Err(ContractError::InvalidAddress);
+        }
         let old_treasury = get_treasury(&env).ok();
         set_treasury(&env, &treasury);
         emit_treasury_updated(&env, caller, old_treasury, treasury);
@@ -5267,6 +5419,11 @@ pub fn cancel_admin_proposal(env: Env, caller: Address) -> Result<(), ContractEr
     /// Returns the full proposal record for a given ID.
     pub fn get_proposal(env: Env, proposal_id: u64) -> Result<Proposal, ContractError> {
         storage::get_proposal(&env, proposal_id)
+    }
+
+    /// Returns whether `voter` has already cast a vote on `proposal_id`.
+    pub fn get_vote_status(env: Env, proposal_id: u64, voter: Address) -> bool {
+        storage::has_governance_voted(&env, proposal_id, &voter)
     }
 
     /// Returns the current governance quorum threshold.
